@@ -1,6 +1,6 @@
 # Device State Monitor Multi-Hub — User Guide
 
-**App version:** 1.80  
+**App version:** 1.81  
 **Applies to:** Hubitat Elevation, same-LAN multi-hub deployments
 
 ---
