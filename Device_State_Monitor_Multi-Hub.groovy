@@ -63,6 +63,9 @@ FEATURES:
       whose driver declares ContactSensor but only sends "acceleration")
       shows its acceleration state instead — "active" is flagged in red
       like "open", "inactive" is shown in green like "closed".
+    * Fast HSM cancel confirmation (1.81): clicking "Cancel HSM Alerts" shows
+      the confirmation immediately, above the last-built report, instead of
+      re-querying every hub first. "Refresh Table" still forces a full rebuild.
 */
 
 import hubitat.helper.RMUtils
@@ -72,22 +75,27 @@ import groovy.transform.Field
 @Field static final String PB_RM_VERSION                     = "5.0"
 @Field static final int    PB_SCAN_TIMEOUT_SECS              = 360
 @Field static final int    PB_STATUS_REQUEST_TIMEOUT_SECS    = 30
-@Field static final int    PB_STATUS_WATCHDOG_INTERVAL_SECS   = 5    // sequential per-request watchdog check interval
-@Field static final int    PB_STATUS_READ_MAX_ATTEMPTS        = 3
+@Field static final int    PB_STATUS_WATCHDOG_INTERVAL_SECS  = 5    // sequential per-request watchdog check interval
+@Field static final int    PB_STATUS_READ_MAX_ATTEMPTS       = 3
 
 // HSM cancel-alerts (1.79)
 @Field static final int    HSM_CANCEL_CONFIRM_SECS  = 60    // a "Cancel HSM Alerts" click must be confirmed within this window
 @Field static final int    HSM_CANCEL_GRACE_SECS    = 20    // after a cancel, an ALERT still seen on the hub's pages is treated as "pending", not re-latched
 @Field static final int    HSM_CANCEL_TRACK_SECS    = 600   // how long a sent cancel is tracked for the result note under the badge
 
+// Last fully built report HTML, keyed by app instance ID (1.81). Memory only: lets
+// the HSM cancel confirmation page render without re-querying any hub. Empty
+// after a hub restart / code save, which the confirmation page tolerates.
+@Field static Map       lastReportHtml       = [:]
+
 // Transient PB scan state. Like Private Boolean Manager, this avoids writing
 // hundreds of intermediate rows to Hubitat's state database during a scan.
-@Field static String    pbCurrentScanId      = null
-@Field static Long      pbScanStartMs        = 0L
-@Field static List<Map> pbScanRuleQueue      = null // all selected rules, read one at a time
-@Field static Map       pbScanPartialResults = null
+@Field static String    pbCurrentScanId       = null
+@Field static Long      pbScanStartMs         = 0L
+@Field static List<Map> pbScanRuleQueue       = null // all selected rules, read one at a time
+@Field static Map       pbScanPartialResults  = null
 @Field static Integer   pbScanSequentialIdx   = 0
-@Field static Map       pbScanSequentialAttempts = [:] // rule key -> attempts already completed
+@Field static Map       pbScanSequentialAttempts  = [:] // rule key -> attempts already completed
 @Field static String    pbScanSequentialActiveKey = null
 @Field static String    pbScanSequentialRequestToken = null
 @Field static Long      pbScanSequentialStartedMs = 0L
@@ -99,10 +107,10 @@ import groovy.transform.Field
 // chain wrote to state). mainPage() read-repairs state from this map.
 @Field static Map       pbFinalizedResults      = null
 @Field static List      pbScanDiscoveryWarnings = null
-@Field static String    pbToggleRuleId           = null   // serializes PB click actions against scans / other clicks
+@Field static String    pbToggleRuleId          = null   // serializes PB click actions against scans / other clicks
 
 definition(
-    name:         "Device State Monitor Multi-Hub 1.80",
+    name:         "Device State Monitor Multi-Hub 1.81",
     namespace:    "John Land",
     author:       "John Land via Claude AI and ChatGPT",
     description:  "Reports device states, health/activity, and FALSE Private Booleans across up to three hubs",
@@ -181,9 +189,20 @@ def mainPage() {
             // report generation runs the HSM verification poll, which can
             // latch a newly-detected alert or auto-clear a stale one.
             // Evaluating the buttons first left them one refresh behind (1.58).
-            def reportHtml = handler()
-            renderHsmAlertButtons()
-            paragraph reportHtml
+            //
+            // Exception (1.81): while a "Cancel HSM Alerts" click is waiting
+            // for its confirmation, nothing needs re-querying. Show the prompt
+            // at once above the last-built report.
+            Map hsmPending = activeHsmCancelPending()
+            if (hsmPending && !hsmPending.fullRender) {
+                renderHsmAlertButtons()
+                paragraph cachedReportForHsmConfirm()
+            } else {
+                def reportHtml = handler()
+                lastReportHtml[app.id.toString()] = reportHtml
+                renderHsmAlertButtons()
+                paragraph reportHtml
+            }
         }
 
         // ── Second Refresh button (bottom of report, above config sections) ──
@@ -325,9 +344,9 @@ def mainPage() {
         def hub2ActionVal  = settings["hub2Action"]
         def hub2ActionOpen = (hub2ActionVal && hub2ActionVal != "none")
 
-        def h2OnList     = normalizeSelectionList(settings["hub2SelectedOnDevices"])
-        def h2OffList    = normalizeSelectionList(settings["hub2SelectedOffDevices"])
-        def h2HealthList = normalizeSelectionList(settings["hub2SelectedHealthDevices"])
+        def h2OnList      = normalizeSelectionList(settings["hub2SelectedOnDevices"])
+        def h2OffList     = normalizeSelectionList(settings["hub2SelectedOffDevices"])
+        def h2HealthList  = normalizeSelectionList(settings["hub2SelectedHealthDevices"])
         def h2LockList    = normalizeSelectionList(settings["hub2SelectedLockDevices"])
         def h2ContactList = normalizeSelectionList(settings["hub2SelectedContactDevices"])
         if (hub2ActionOpen) {
@@ -336,15 +355,15 @@ def mainPage() {
             def storedLck = state["hub2LockDevices"]    ?: []
             def storedCt  = state["hub2ContactDevices"] ?: []
             switch (hub2ActionVal) {
-                case "selAllOn":      h2OnList     = stored.collect    { it.id.toString() }; break
-                case "unselAllOn":    h2OnList     = []; break
-                case "selAllOff":     h2OffList    = stored.collect    { it.id.toString() }; break
-                case "unselAllOff":   h2OffList    = []; break
-                case "selAllHealth":  h2HealthList = storedAll.collect { it.id.toString() }; break
-                case "unselAllHealth":h2HealthList = []; break
-                case "selAllLock":    h2LockList   = storedLck.collect { it.id.toString() }; break
-                case "unselAllLock":  h2LockList   = []; break
-                case "selAllContact": h2ContactList = storedCt.collect { it.id.toString() }; break
+                case "selAllOn":        h2OnList      = stored.collect    { it.id.toString() }; break
+                case "unselAllOn":      h2OnList      = []; break
+                case "selAllOff":       h2OffList     = stored.collect    { it.id.toString() }; break
+                case "unselAllOff":     h2OffList     = []; break
+                case "selAllHealth":    h2HealthList  = storedAll.collect { it.id.toString() }; break
+                case "unselAllHealth":  h2HealthList  = []; break
+                case "selAllLock":      h2LockList    = storedLck.collect { it.id.toString() }; break
+                case "unselAllLock":    h2LockList    = []; break
+                case "selAllContact":   h2ContactList = storedCt.collect  { it.id.toString() }; break
                 case "unselAllContact": h2ContactList = []; break
             }
         }
@@ -436,9 +455,9 @@ def mainPage() {
         def hub3ActionVal  = settings["hub3Action"]
         def hub3ActionOpen = (hub3ActionVal && hub3ActionVal != "none")
 
-        def h3OnList     = normalizeSelectionList(settings["hub3SelectedOnDevices"])
-        def h3OffList    = normalizeSelectionList(settings["hub3SelectedOffDevices"])
-        def h3HealthList = normalizeSelectionList(settings["hub3SelectedHealthDevices"])
+        def h3OnList      = normalizeSelectionList(settings["hub3SelectedOnDevices"])
+        def h3OffList     = normalizeSelectionList(settings["hub3SelectedOffDevices"])
+        def h3HealthList  = normalizeSelectionList(settings["hub3SelectedHealthDevices"])
         def h3LockList    = normalizeSelectionList(settings["hub3SelectedLockDevices"])
         def h3ContactList = normalizeSelectionList(settings["hub3SelectedContactDevices"])
         if (hub3ActionOpen) {
@@ -447,15 +466,15 @@ def mainPage() {
             def storedLck = state["hub3LockDevices"]    ?: []
             def storedCt  = state["hub3ContactDevices"] ?: []
             switch (hub3ActionVal) {
-                case "selAllOn":      h3OnList     = stored.collect    { it.id.toString() }; break
-                case "unselAllOn":    h3OnList     = []; break
-                case "selAllOff":     h3OffList    = stored.collect    { it.id.toString() }; break
-                case "unselAllOff":   h3OffList    = []; break
-                case "selAllHealth":  h3HealthList = storedAll.collect { it.id.toString() }; break
-                case "unselAllHealth":h3HealthList = []; break
-                case "selAllLock":    h3LockList   = storedLck.collect { it.id.toString() }; break
-                case "unselAllLock":  h3LockList   = []; break
-                case "selAllContact": h3ContactList = storedCt.collect { it.id.toString() }; break
+                case "selAllOn":        h3OnList      = stored.collect    { it.id.toString() }; break
+                case "unselAllOn":      h3OnList      = []; break
+                case "selAllOff":       h3OffList     = stored.collect    { it.id.toString() }; break
+                case "unselAllOff":     h3OffList     = []; break
+                case "selAllHealth":    h3HealthList  = storedAll.collect { it.id.toString() }; break
+                case "unselAllHealth"  :h3HealthList  = []; break
+                case "selAllLock":      h3LockList    = storedLck.collect { it.id.toString() }; break
+                case "unselAllLock":    h3LockList    = []; break
+                case "selAllContact":   h3ContactList = storedCt.collect { it.id.toString() }; break
                 case "unselAllContact": h3ContactList = []; break
             }
         }
@@ -1441,10 +1460,12 @@ def appButtonHandler(btn) {
         return
     }
     if (btn in ["btnScanPbFalseTop", "btnScanPbFalseBottom"]) {
+        requestFullRenderWhileHsmPending()
         if (anyPbFalseHubShown()) startPbFalseScan()
         return
     }
     if (btn in ["refresh", "refresh2"]) {
+        requestFullRenderWhileHsmPending()
         if (enableLogging) log.debug "Device/report refresh requested"
         return
     }
@@ -2218,7 +2239,7 @@ private void loadRemoteDeviceList(int hubNum, String ip, String appId, String to
         state["hub${hubNum}ContactDevices"] = contactList
         state["hub${hubNum}AllDevices"]     = allList
         state["hub${hubNum}DisabledIds"]    = disabledIds
-        state["hub${hubNum}LoadStatus"]  = "OK: ${switchList.size()} switch / ${lockList.size()} lock / ${contactList.size()} contact device${switchList.size() == 1 ? '' : 's'} loaded (${allList.size()} enabled, ${disabledIds.size()} disabled)"
+        state["hub${hubNum}LoadStatus"]     = "OK: ${switchList.size()} switch / ${lockList.size()} lock / ${contactList.size()} contact device${switchList.size() == 1 ? '' : 's'} loaded (${allList.size()} enabled, ${disabledIds.size()} disabled)"
         log.info "${hubLabel}: Loaded ${switchList.size()} switch, ${lockList.size()} lock, ${contactList.size()} contact, ${allList.size()} enabled, ${disabledIds.size()} disabled."
     } catch (Exception e) {
         log.error "${hubLabel}: Error loading device list — ${e.message}"
@@ -2227,7 +2248,7 @@ private void loadRemoteDeviceList(int hubNum, String ip, String appId, String to
         state["hub${hubNum}ContactDevices"] = []
         state["hub${hubNum}AllDevices"]     = []
         state["hub${hubNum}DisabledIds"]    = []
-        state["hub${hubNum}LoadStatus"]  = "Error: ${e.message}"
+        state["hub${hubNum}LoadStatus"]     = "Error: ${e.message}"
     }
 }
 
@@ -2281,8 +2302,8 @@ String handler() {
     def totalMins = (totalMs / 60000).toInteger()
     def totalSecs = ((totalMs % 60000) / 1000).toInteger()
     def totalStr  = String.format("%d:%02d", totalMins, totalSecs)
-    def collectMs  = report.collectMs ?: 0
-    def renderMs   = totalMs - collectMs
+    def collectMs = report.collectMs ?: 0
+    def renderMs  = totalMs - collectMs
     def fmtMs = { long ms ->
         def s = (ms / 1000).toInteger()
         def t = ((ms % 1000) / 100).toInteger()
@@ -2437,13 +2458,13 @@ private Map collectAllDeviceStates() {
                     activityThresholdMs, activityThreshHours)
             if (supWarn && !warnings.contains(supWarn)) warnings << supWarn
             healthPool.addAll(supRows.collect { e ->
-                [displayName: e.displayName, room: e.room, hub: hub1LabelVal,
+                [displayName:  e.displayName, room: e.room, hub: hub1LabelVal,
                  linkUrl: "/device/edit/${e.devId}", status: e.status,
                  lastActivity: e.lastActivity, lastActivityStr: e.lastActivityStr,
-                 issue: e.issue,
+                 issue:        e.issue,
                  healthStatus: e.healthStatus ?: "n/a",
-                 battery:     e.battery      ?: "n/a",
-                 lastBattery: e.lastBattery  ?: "n/a"]
+                 battery:      e.battery      ?: "n/a",
+                 lastBattery:  e.lastBattery  ?: "n/a"]
             })
         } else if (enableLogging) {
             log.info "Hub #1 health: ${hub1SupplementIds.size()} supplementary device ID(s) skipped — Hub #1 Maker API app ID and token are required to health-check devices outside the capability picker"
@@ -2551,13 +2572,13 @@ private Map collectAllDeviceStates() {
                                         excludeVirt, excludeSysRoom, excludeIds, healthIds, activityThresholdMs, activityThreshHours)
             if (hWarn && !warnings.contains(hWarn)) warnings << hWarn
             healthPool.addAll(hEntries.collect { e ->
-                [displayName: e.displayName, room: e.room, hub: hubLabel,
-                 linkUrl: e.linkUrl, status: e.status,
+                [displayName:  e.displayName, room: e.room, hub: hubLabel,
+                 linkUrl:      e.linkUrl, status: e.status,
                  lastActivity: e.lastActivity, lastActivityStr: e.lastActivityStr,
-                 issue: e.issue,
+                 issue:        e.issue,
                  healthStatus: e.healthStatus ?: "n/a",
-                 battery:     e.battery      ?: "n/a",
-                 lastBattery: e.lastBattery  ?: "n/a"]
+                 battery:      e.battery      ?: "n/a",
+                 lastBattery:  e.lastBattery  ?: "n/a"]
             })
         }
     }
@@ -3310,6 +3331,22 @@ private Map activeHsmCancelPending() {
     return p as Map
 }
 
+// Refresh / Scan clicked while a confirmation is still pending: keep the
+// confirmation (and its original expiry) but rebuild the report (1.81).
+private void requestFullRenderWhileHsmPending() {
+    Map p = activeHsmCancelPending()
+    if (p) state.hsmCancelPending = [hub: p.hub, at: p.at, fullRender: true]
+}
+
+// Report body shown beneath the HSM cancel confirmation (1.81).
+private String cachedReportForHsmConfirm() {
+    String cached = lastReportHtml[app.id.toString()]?.toString()
+    if (!cached) {
+        return "<small><i>The report will be rebuilt after you answer above.</i></small>"
+    }
+    return "<small><i>Showing the previous report while you confirm; it will be rebuilt after you answer above.</i></small><br>" + cached
+}
+
 private Long hsmCancelSentMs(int hubNum) {
     def v = state["hsmCancelSentAt${hubNum}".toString()]
     if (v == null) return null
@@ -3478,13 +3515,13 @@ private void renderHsmAlertButtons() {
 // hsmStatus can read "disarmed" even while smoke/water monitoring is active.
 private Map hsmStatusDisplayMap() {
     return [
-        "armedAway"   : [label: "Armed Away",         color: "#cc0000", icon: "&#x1F534;"],
-        "armingAway"  : [label: "Arming Away\u2026",  color: "#cc6600", icon: "&#x23F3;"],
-        "armedHome"   : [label: "Armed Home",          color: "#cc6600", icon: "&#x1F7E0;"],
-        "armingHome"  : [label: "Arming Home\u2026",   color: "#cc6600", icon: "&#x23F3;"],
-        "armedNight"  : [label: "Armed Night",         color: "#8800cc", icon: "&#x1F7E3;"],
-        "armingNight" : [label: "Arming Night\u2026",  color: "#8800cc", icon: "&#x23F3;"],
-        "disarmed"    : [label: "Intrusion Disarmed",     color: "#1a7a1a", icon: "&#x1F7E2;"],
+        "armedAway"   : [label: "Armed Away",              color: "#cc0000", icon: "&#x1F534;"],
+        "armingAway"  : [label: "Arming Away\u2026",       color: "#cc6600", icon: "&#x23F3;"],
+        "armedHome"   : [label: "Armed Home",              color: "#cc6600", icon: "&#x1F7E0;"],
+        "armingHome"  : [label: "Arming Home\u2026",       color: "#cc6600", icon: "&#x23F3;"],
+        "armedNight"  : [label: "Armed Night",             color: "#8800cc", icon: "&#x1F7E3;"],
+        "armingNight" : [label: "Arming Night\u2026",      color: "#8800cc", icon: "&#x23F3;"],
+        "disarmed"    : [label: "Intrusion Disarmed",      color: "#1a7a1a", icon: "&#x1F7E2;"],
         "allDisarmed" : [label: "All Monitoring Disarmed", color: "#1a7a1a", icon: "&#x1F7E2;"],
     ]
 }
